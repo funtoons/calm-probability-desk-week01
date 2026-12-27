@@ -44,8 +44,17 @@ def api(method: str, path: str, payload: dict | None = None) -> dict:
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
                  "Accept": "application/json", "User-Agent": "calm-probability-desk"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode())
+    last: Exception | None = None
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError:
+            raise
+        except Exception as exc:  # predicted.gg drops connections now and then
+            last = exc
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"api {method} {path} failed after retries: {last}")
 
 
 def load_state() -> dict:
