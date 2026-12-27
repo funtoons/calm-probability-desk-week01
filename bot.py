@@ -67,14 +67,28 @@ def place(state: dict, order: dict) -> dict:
     body = {k: order[k] for k in ("symbol", "side", "type", "asset_class", "qty", "limit_price", "time_in_force")}
     body["client_order_id"] = tag
     save_state(state)  # counter is durable before the order leaves
-    try:
-        result = api("POST", "/v1/orders", body)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:300]
-        print(f"{tag} {body['symbol']} rejected HTTP {exc.code}: {detail}", flush=True)
-        state["placed"][body["symbol"]] = {"tag": tag, "error": exc.code}
-        save_state(state)
-        return {}
+    result = {}
+    for attempt in range(4):
+        try:
+            result = api("POST", "/v1/orders", body)
+            break
+        except urllib.error.HTTPError as exc:
+            if attempt == 3:
+                detail = exc.read().decode(errors="replace")[:300]
+                print(f"{tag} {body['symbol']} rejected HTTP {exc.code}: {detail}", flush=True)
+                state["placed"][body["symbol"]] = {"tag": tag, "error": exc.code}
+                save_state(state)
+                return {}
+            time.sleep(2 * (attempt + 1))
+        except Exception as exc:  # transient disconnect: same tag is idempotent
+            print(f"{tag} {body['symbol']} transient error, retrying: {exc}", flush=True)
+            if attempt == 3:
+                # The order may still have been accepted; reconcile on restart
+                # from /v1/orders instead of placing a duplicate.
+                state["placed"][body["symbol"]] = {"tag": tag, "unknown": True}
+                save_state(state)
+                return {}
+            time.sleep(2 * (attempt + 1))
     state["placed"][body["symbol"]] = {"tag": tag, "qty": body["qty"], "limit_price": body["limit_price"]}
     save_state(state)
     print(f"{tag} {body['symbol']} qty={body['qty']} limit={body['limit_price']} accepted", flush=True)
@@ -101,6 +115,19 @@ def main() -> int:
     state = load_state()
     save_state(state)
 
+    # Reconcile: any tagged prediction order the server already accepted
+    # counts as placed, even if this process died before recording it.
+    try:
+        for item in api("GET", "/v1/orders").get("items", []):
+            tag = str(item.get("client_order_id", ""))
+            if item.get("asset_class") == "prediction" and tag.startswith("mf1."):
+                state["placed"].setdefault(item["symbol"], {"tag": tag, "reconciled": True})
+                counter = tag.rsplit(".", 1)[-1]
+                if counter.isdigit():
+                    state["counter"] = max(state["counter"], int(counter))
+        save_state(state)
+    except Exception as exc:
+        print(f"reconcile error: {exc}", flush=True)
     eq = equity()
     print(f"start equity={eq:.2f} fills={fills()} placed={len(state['placed'])}", flush=True)
     for order in planned_orders(eq):
